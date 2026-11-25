@@ -433,12 +433,17 @@ def normalize_per_land_area_fixed_pitch(scenario: str, dataset: xr.Dataset):
     return xr.merge(res)
 
 
-def normalize_per_land_area_variable_pitch(dataset: xr.Dataset):
+def normalize_per_land_area_variable_pitch(scenario: str, dataset: xr.Dataset):
     TOTAL_MODULE_AREA = 0.104  # acres
     CW = 2  # meters
 
     # total ground area occupied by array (acres)
     ground_area_occupied_acres = TOTAL_MODULE_AREA * dataset.pitch / CW
+
+    # PVmodule_1mxgap (kestrel 08 / published 09): 1:1 panel to inter-row
+    # spacing doubles land footprint relative to contiguous modules.
+    if scenario == "08":
+        ground_area_occupied_acres = ground_area_occupied_acres * 2
 
     res = []
     for var_name in ENERGY_VARIABLES:
@@ -498,7 +503,10 @@ def farmable_land_percent(ds: xr.Dataset) -> xr.DataArray:
 
 def photosynthetically_active_radiation(edge_to_edge_ds: xr.Dataset) -> xr.DataArray:
     """
-    Calculate PAR (mol m^-1 s^-1) from ground irradiance (w/m^2).
+    Calculate PAR (µmol m^-2 s^-1) from ground irradiance (W/m^2).
+
+    Night-time hours (edgetoedge == 0) are set to 0 rather than retaining the
+    positive intercept from the empirical linear fit.
     """
 
     if "edgetoedge" not in edge_to_edge_ds.data_vars:
@@ -506,6 +514,7 @@ def photosynthetically_active_radiation(edge_to_edge_ds: xr.Dataset) -> xr.DataA
         raise ValueError("'edgetoedge' must be a datavariable in the provided dataset")
 
     edgetoedge_par = 2.45744 * edge_to_edge_ds.edgetoedge + 22.4778
+    edgetoedge_par = xr.where(edge_to_edge_ds.edgetoedge == 0, 0.0, edgetoedge_par)
     edgetoedge_par = edgetoedge_par.rename("edgetoedge_par")
 
     return edgetoedge_par
@@ -593,7 +602,9 @@ def postprocessing(
             scenario, scenario_dataset
         )
     else:
-        area_normalized_ds = normalize_per_land_area_variable_pitch(scenario_dataset)
+        area_normalized_ds = normalize_per_land_area_variable_pitch(
+            scenario, scenario_dataset
+        )
 
     kWdc_installed_normalized_ds = normalize_per_kWdc_installed(scenario_dataset)
     farmable_land_percent_da = farmable_land_percent(scenario_dataset)
