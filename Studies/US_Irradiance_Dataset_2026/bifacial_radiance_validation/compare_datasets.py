@@ -1083,6 +1083,70 @@ def compare_datasets(data_file='all_results.pkl', output_file=None):
         print("Generating plots: Metrics vs Hour of Day by Setup")
         print("="*60)
         plot_metrics_vs_hour_by_setup(hour_summary_by_setup, output_file=output_file)
+
+        # Calculate statistics by month (per GID and setup)
+        print("\n" + "="*60)
+        print("Calculating statistics by month...")
+        print("="*60)
+
+        all_matched_df['month'] = (
+            pd.Timestamp('2023-01-01') + pd.to_timedelta(all_matched_df['dayofyear'] - 1, unit='D')
+        ).dt.month
+
+        month_results_by_gid_setup = []
+
+        for (gid, setup, month), group in all_matched_df.groupby(['gid', 'setup', 'month']):
+            meas = group['validation_irr'].values
+            model = group['pysam_irr'].values
+
+            mask = (meas > 0.1) & (model > 0.1)
+            meas_filtered = meas[mask]
+            model_filtered = model[mask]
+
+            if len(meas_filtered) == 0:
+                continue
+
+            mbd_pct = MBD(meas_filtered, model_filtered)
+            rmse_pct = RMSE(meas_filtered, model_filtered)
+            mad_pct = MAD(meas_filtered, model_filtered)
+            mbd_abs_val = MBD_abs(meas_filtered, model_filtered)
+            rmse_abs_val = RMSE_abs(meas_filtered, model_filtered)
+            mad_abs_val = MAD_abs(meas_filtered, model_filtered)
+
+            n_points = len(meas_filtered)
+            mean_meas = meas_filtered.mean()
+            mean_model = model_filtered.mean()
+            corr = np.corrcoef(meas_filtered, model_filtered)[0, 1] if len(meas_filtered) > 1 else np.nan
+
+            month_results_by_gid_setup.append({
+                'gid': gid,
+                'setup': setup,
+                'month': month,
+                'n_points': n_points,
+                'mean_validation': mean_meas,
+                'mean_pysam': mean_model,
+                'MBD_percent': mbd_pct,
+                'RMSE_percent': rmse_pct,
+                'MAD_percent': mad_pct,
+                'MBD_absolute': mbd_abs_val,
+                'RMSE_absolute': rmse_abs_val,
+                'MAD_absolute': mad_abs_val,
+                'correlation': corr
+            })
+
+        month_summary_by_gid_setup = pd.DataFrame(month_results_by_gid_setup).sort_values(
+            ['gid', 'setup', 'month']
+        )
+
+        print("\n" + "="*60)
+        print("SUMMARY STATISTICS BY MONTH AND GID/SETUP")
+        print("="*60)
+        print(month_summary_by_gid_setup.to_string(index=False))
+
+        if output_file:
+            month_gid_setup_output = output_file.replace('.csv', '_by_month_gid_setup.csv')
+            month_summary_by_gid_setup.to_csv(month_gid_setup_output, index=False)
+            print(f"\nMonth statistics (by GID and setup) saved to: {month_gid_setup_output}")
     else:
         print("No matched data available for hour-based analysis.")
     
@@ -1200,7 +1264,8 @@ def plot_from_csv(hour_overall_csv=None, hour_setup_csv=None, output_file=None):
     Returns
     -------
     tuple
-        Tuple of (overall_plot_path, setup_plot_path), either may be None
+        Tuple of (overall_plot_path, setup_plot_path)
+        Either may be None if the corresponding CSV was not provided
     """
     overall_plot_path = None
     setup_plot_path = None
@@ -1252,7 +1317,7 @@ def plot_from_csv(hour_overall_csv=None, hour_setup_csv=None, output_file=None):
                 
                 print(f"Generating plot: Metrics vs Hour of Day by Setup")
                 setup_plot_path = plot_metrics_vs_hour_by_setup(hour_setup_df, output_file=plot_output)
-    
+
     return overall_plot_path, setup_plot_path
 
 
@@ -1300,7 +1365,7 @@ Examples:
     parser.add_argument(
         '--plot-only',
         action='store_true',
-        help='Only generate plots from pre-calculated CSV file (requires --hour-csv)'
+        help='Only generate plots from pre-calculated CSV file(s) (requires at least one of --hour-csv, --setup-csv)'
     )
     
     parser.add_argument(
@@ -1338,7 +1403,7 @@ Examples:
         if setup_path:
             print(f"By-setup plot saved to: {setup_path}")
         
-        return overall_path, setup_path
+        return overall_path, setup_path, month_paths
     
     # Normal mode: full comparison
     # Set default output filename if not provided

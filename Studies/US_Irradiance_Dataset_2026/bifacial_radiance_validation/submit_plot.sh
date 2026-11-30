@@ -86,5 +86,15 @@ for TIMESTAMP_STR in "${TIMESTAMPS[@]}"; do
         --output "$OUTPUT_DIR/june21_${TIMESTAMP_FILENAME}_comparison.png"
 done
 
+MONTH_CSV="comparison_results_by_month_gid_setup.csv"
+if [ -f "$MONTH_CSV" ]; then
+  echo "Generating monthly metrics plots..."
+  python plot_metrics_vs_month.py \
+    --month-csv "$MONTH_CSV" \
+    --output "$OUTPUT_DIR/comparison_results"
+else
+  echo "Warning: $MONTH_CSV not found. Skipping monthly metrics plots."
+fi
+
 echo "All plots generated in: $OUTPUT_DIR"
 
