@@ -5,7 +5,8 @@ Generates per-location line plots of mean bias difference and RMSE vs calendar m
 one line per setup, from a pre-calculated monthly statistics CSV
 (e.g. comparison_results_by_month_gid_setup.csv from compare_datasets.py).
 
-Writes both absolute (W/m²) and percent (%) PNG sets per location.
+Writes separate absolute (W/m²) and percent (%) PNGs for MBD and RMSE per location
+(filenames include mbd / rmse tags).
 
 Usage:
     python plot_metrics_vs_month.py
@@ -36,18 +37,18 @@ def _racking_linestyle(setup):
 
 def plot_metrics_vs_month(month_summary_by_gid_setup_df, output_file=None):
     """
-    Plot MBD and RMSE vs month of year, one figure per location.
+    Plot MBD and RMSE vs month of year, one single-axes figure per metric.
 
-    Writes absolute (W/m²) and percent (%) figures. Each figure has two subplots:
-    MBD (left) and RMSE (right), with one line per setup/configuration.
-    Linestyle encodes racking group (1–5 / 6–10 / 11).
+    Writes absolute (W/m²) and percent (%) figures for MBD and RMSE separately,
+    with one line per setup/configuration. Linestyle encodes racking group
+    (1–5 / 6–10 / 11). Canvas and axis/tick label sizes match irradiance heatmaps.
 
     Parameters
     ----------
     month_summary_by_gid_setup_df : pd.DataFrame
         DataFrame with columns gid, setup, month, and absolute and/or percent metrics
     output_file : str, optional
-        Base output path (PNGs saved with location and unit suffixes)
+        Base output path (PNGs saved with metric, unit, and location suffixes)
 
     Returns
     -------
@@ -68,11 +69,21 @@ def plot_metrics_vs_month(month_summary_by_gid_setup_df, output_file=None):
     if all(c in month_summary_by_gid_setup_df.columns for c in ('MBD_absolute', 'RMSE_absolute')):
         metric_modes.append({
             'name': 'absolute',
-            'mbd_col': 'MBD_absolute',
-            'rmse_col': 'RMSE_absolute',
-            'mbd_ylabel': 'Mean Bias Difference (W/m²)',
-            'rmse_ylabel': 'Root Mean Squared Error (W/m²)',
             'file_infix': 'metrics_vs_month',
+            'metrics': [
+                {
+                    'col': 'MBD_absolute',
+                    'ylabel': 'Mean Bias Difference (W/m²)',
+                    'tag': 'mbd',
+                    'zero_line': True,
+                },
+                {
+                    'col': 'RMSE_absolute',
+                    'ylabel': 'Root Mean Squared Error (W/m²)',
+                    'tag': 'rmse',
+                    'zero_line': False,
+                },
+            ],
         })
     else:
         warnings.warn("Missing MBD_absolute/RMSE_absolute; skipping absolute plots")
@@ -80,11 +91,21 @@ def plot_metrics_vs_month(month_summary_by_gid_setup_df, output_file=None):
     if all(c in month_summary_by_gid_setup_df.columns for c in ('MBD_percent', 'RMSE_percent')):
         metric_modes.append({
             'name': 'percent',
-            'mbd_col': 'MBD_percent',
-            'rmse_col': 'RMSE_percent',
-            'mbd_ylabel': 'Mean Bias Difference (%)',
-            'rmse_ylabel': 'Root Mean Squared Error (%)',
             'file_infix': 'metrics_vs_month_percent',
+            'metrics': [
+                {
+                    'col': 'MBD_percent',
+                    'ylabel': 'Mean Bias Difference (%)',
+                    'tag': 'mbd',
+                    'zero_line': True,
+                },
+                {
+                    'col': 'RMSE_percent',
+                    'ylabel': 'Root Mean Squared Error (%)',
+                    'tag': 'rmse',
+                    'zero_line': False,
+                },
+            ],
         })
     else:
         warnings.warn("Missing MBD_percent/RMSE_percent; skipping percent plots")
@@ -126,64 +147,56 @@ def plot_metrics_vs_month(month_summary_by_gid_setup_df, output_file=None):
         setups = sorted(loc_data['setup'].unique())
 
         for mode in metric_modes:
-            fig, (ax_mbd, ax_rmse) = plt.subplots(1, 2, figsize=(16, 6))
-            fig.suptitle(location_name, fontsize=16, fontweight='bold')
+            for metric in mode['metrics']:
+                fig, ax = plt.subplots(figsize=(12, 8))
+                ax.set_title(location_name, fontsize=16, fontweight='bold')
 
-            handles = []
-            labels = []
+                handles = []
+                labels = []
 
-            for i, setup in enumerate(setups):
-                setup_data = loc_data[loc_data['setup'] == setup].sort_values('month')
-                color = tab10[i % n_colors]
-                linestyle = _racking_linestyle(setup)
+                for i, setup in enumerate(setups):
+                    setup_data = loc_data[loc_data['setup'] == setup].sort_values('month')
+                    color = tab10[i % n_colors]
+                    linestyle = _racking_linestyle(setup)
 
-                mbd_by_month = setup_data.set_index('month').reindex(months)[mode['mbd_col']]
-                rmse_by_month = setup_data.set_index('month').reindex(months)[mode['rmse_col']]
+                    values = setup_data.set_index('month').reindex(months)[metric['col']]
+                    label = str(int(setup)) if float(setup) == int(setup) else str(setup)
 
-                label = str(int(setup)) if float(setup) == int(setup) else str(setup)
+                    (line,) = ax.plot(
+                        months, values.values,
+                        linewidth=2, marker='', color=color, linestyle=linestyle,
+                        alpha=0.7, label=label
+                    )
+                    handles.append(line)
+                    labels.append(label)
 
-                (line_mbd,) = ax_mbd.plot(
-                    months, mbd_by_month.values,
-                    linewidth=2, marker='', color=color, linestyle=linestyle,
-                    alpha=0.7, label=label
+                ax.set_xlabel('Month', fontsize=10)
+                ax.set_ylabel(metric['ylabel'], fontsize=10)
+                ax.tick_params(axis='both', labelsize=8)
+                ax.grid(True, alpha=0.3)
+                if metric['zero_line']:
+                    ax.axhline(y=0, color='gray', linestyle='--', linewidth=1, alpha=0.5)
+                ax.set_xlim(0.5, 12.5)
+                ax.set_xticks(months)
+                ax.set_xticklabels(month_labels)
+
+                fig.subplots_adjust(right=0.82)
+                fig.legend(handles, labels, loc='center left', bbox_to_anchor=(0.84, 0.5),
+                           fontsize=9, title='Config')
+
+                infix = mode['file_infix']
+                tag = metric['tag']
+                if base_path:
+                    plot_path = f'{base_path}_{infix}_{tag}_{slug}.png'
+                else:
+                    plot_path = f'{infix}_{tag}_{slug}.png'
+
+                plt.savefig(plot_path, dpi=300, bbox_inches='tight')
+                print(
+                    f"Metrics vs month ({mode['name']}, {tag}) plot saved to: {plot_path}"
                 )
-                ax_rmse.plot(
-                    months, rmse_by_month.values,
-                    linewidth=2, marker='', color=color, linestyle=linestyle,
-                    alpha=0.7, label=label
-                )
-                handles.append(line_mbd)
-                labels.append(label)
-
-            ax_mbd.set_xlabel('Month', fontsize=10)
-            ax_mbd.set_ylabel(mode['mbd_ylabel'], fontsize=10)
-            ax_mbd.grid(True, alpha=0.3)
-            ax_mbd.axhline(y=0, color='gray', linestyle='--', linewidth=1, alpha=0.5)
-            ax_mbd.set_xlim(0.5, 12.5)
-            ax_mbd.set_xticks(months)
-            ax_mbd.set_xticklabels(month_labels)
-
-            ax_rmse.set_xlabel('Month', fontsize=10)
-            ax_rmse.set_ylabel(mode['rmse_ylabel'], fontsize=10)
-            ax_rmse.grid(True, alpha=0.3)
-            ax_rmse.set_xlim(0.5, 12.5)
-            ax_rmse.set_xticks(months)
-            ax_rmse.set_xticklabels(month_labels)
-
-            fig.subplots_adjust(right=0.82)
-            fig.legend(handles, labels, loc='center left', bbox_to_anchor=(0.84, 0.5),
-                       fontsize=9, title='Config')
-
-            infix = mode['file_infix']
-            if base_path:
-                plot_path = f'{base_path}_{infix}_{slug}.png'
-            else:
-                plot_path = f'{infix}_{slug}.png'
-
-            plt.savefig(plot_path, dpi=300, bbox_inches='tight')
-            print(f"Metrics vs month ({mode['name']}) plot saved to: {plot_path}")
-            plt.close()
-            saved_paths.append(plot_path)
+                plt.close()
+                saved_paths.append(plot_path)
 
     return saved_paths
 
@@ -192,7 +205,7 @@ def main():
     """Command-line interface for monthly metrics plots."""
     parser = argparse.ArgumentParser(
         description='Plot MBD and RMSE vs month by location from a monthly statistics CSV '
-                    '(writes absolute and percent PNG sets)',
+                    '(separate absolute and percent PNGs for each metric)',
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
@@ -213,7 +226,7 @@ Examples:
         '--output',
         type=str,
         default=None,
-        help='Base output path for location PNGs (absolute and percent; default: derived from CSV filename)'
+        help='Base output path for location PNGs (absolute and percent MBD/RMSE; default: derived from CSV filename)'
     )
 
     args = parser.parse_args()
