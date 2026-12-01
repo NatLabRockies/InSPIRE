@@ -4,6 +4,7 @@ Script for parallelizing uploads from Kestrel to S3.
 
 import os
 import sys
+import time
 import logging
 import argparse
 from collections.abc import Iterable
@@ -12,22 +13,44 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import boto3
 from botocore.config import Config
-from botocore.exceptions import ClientError
+from botocore.exceptions import (
+    BotoCoreError,
+    ClientError,
+    ConnectionClosedError,
+    EndpointConnectionError,
+)
 from boto3.s3.transfer import TransferConfig
 
 OEDI_STAGING_BUCKET = "oedi-data-drop"
-HTTP_MAX_POOL_CONNECTIONS = 64
-MULTIPROCESSING_MAX_WORKERS = 32
+
+# Keep file-level concurrency modest on Kestrel: high fan-out overwhelms node DNS
+# and surfaces as socket.gaierror / EndpointConnectionError (sometimes followed by segfault).
+MAX_FILE_WORKERS = int(os.getenv("S3_UPLOAD_WORKERS", "8"))
+HTTP_MAX_POOL_CONNECTIONS = int(os.getenv("S3_UPLOAD_POOL", str(max(MAX_FILE_WORKERS * 2, 16))))
+UPLOAD_RETRIES = int(os.getenv("S3_UPLOAD_RETRIES", "8"))
+UPLOAD_RETRY_BASE_SEC = float(os.getenv("S3_UPLOAD_RETRY_BASE_SEC", "2"))
+UPLOAD_RETRY_MAX_SEC = float(os.getenv("S3_UPLOAD_RETRY_MAX_SEC", "120"))
 
 MULTIPART_MAX_WORKERS = int(os.getenv("MAX_WORKERS", "2"))
 MULTIPART_THRESHOLD = 32 * 1024 * 1024
 MULTIPART_CHUNK = 64 * 1024 * 1024
+
+# Backward-compatible alias used in older logs / docs
+MULTIPROCESSING_MAX_WORKERS = MAX_FILE_WORKERS
 
 logger = logging.getLogger("uploader")
 handler = logging.StreamHandler(sys.stdout)
 handler.setFormatter(logging.Formatter("%(asctime)s - %(levelname)s - %(message)s"))
 logger.addHandler(handler)
 logger.setLevel(logging.INFO)
+
+_TRANSIENT_UPLOAD_ERRORS = (
+    EndpointConnectionError,
+    ConnectionClosedError,
+    ConnectionError,
+    TimeoutError,
+    OSError,
+)
 
 
 def iter_local_files(root: Path) -> Iterable[Path]:
@@ -41,15 +64,70 @@ def build_key(root: Path, file: Path, inspire_prefix: str) -> str:
     return f"{inspire_prefix}{rel}"
 
 
-def upload_one(s3_client, file: Path, bucket: str, key: str, transfer_cfg: TransferConfig) -> tuple[str, int]:
-    s3_client.upload_file(
-        Filename=str(file),
-        Bucket=bucket,
-        Key=key,
-        Config=transfer_cfg,
-        ExtraArgs={},
-    )
-    return key, file.stat().st_size
+def _is_retryable_client_error(exc: ClientError) -> bool:
+    code = (exc.response or {}).get("Error", {}).get("Code", "")
+    return code in {
+        "SlowDown",
+        "RequestTimeout",
+        "RequestTimeoutException",
+        "InternalError",
+        "ServiceUnavailable",
+        "Throttling",
+        "ThroughputExceeded",
+        "RequestTimeTooSkewed",
+    }
+
+
+def upload_one(
+    s3_client,
+    file: Path,
+    bucket: str,
+    key: str,
+    transfer_cfg: TransferConfig,
+) -> tuple[str, int]:
+    last_exc: BaseException | None = None
+    for attempt in range(1, UPLOAD_RETRIES + 1):
+        try:
+            s3_client.upload_file(
+                Filename=str(file),
+                Bucket=bucket,
+                Key=key,
+                Config=transfer_cfg,
+                ExtraArgs={},
+            )
+            return key, file.stat().st_size
+        except ClientError as e:
+            last_exc = e
+            if not _is_retryable_client_error(e) or attempt == UPLOAD_RETRIES:
+                raise
+            delay = min(UPLOAD_RETRY_BASE_SEC * (2 ** (attempt - 1)), UPLOAD_RETRY_MAX_SEC)
+            logger.warning(
+                "Upload retry %d/%d for %s after ClientError %s; sleeping %.1fs",
+                attempt,
+                UPLOAD_RETRIES,
+                key,
+                e,
+                delay,
+            )
+            time.sleep(delay)
+        except _TRANSIENT_UPLOAD_ERRORS as e:
+            last_exc = e
+            if attempt == UPLOAD_RETRIES:
+                break
+            delay = min(UPLOAD_RETRY_BASE_SEC * (2 ** (attempt - 1)), UPLOAD_RETRY_MAX_SEC)
+            logger.warning(
+                "Upload retry %d/%d for %s after %s: %s; sleeping %.1fs",
+                attempt,
+                UPLOAD_RETRIES,
+                key,
+                type(e).__name__,
+                e,
+                delay,
+            )
+            time.sleep(delay)
+
+    assert last_exc is not None
+    raise last_exc
 
 
 def rotated_s3_name(zarr_name: str) -> str:
@@ -81,8 +159,15 @@ def main() -> None:
         help="Do NOT rename locally; only rotate S3 prefix names for 06..11 (11 uploads under 06, 06 under 07, ...).",
     )
     parser.add_argument("--dry-run", action="store_true", help="Plan but do not upload.")
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=MAX_FILE_WORKERS,
+        help=f"Concurrent file uploads (default: {MAX_FILE_WORKERS}, env S3_UPLOAD_WORKERS).",
+    )
 
     args = parser.parse_args()
+    workers = max(1, args.workers)
 
     local_zarr = args.local_zarr_name
     final_dir = Path(args.final_dir)
@@ -102,10 +187,11 @@ def main() -> None:
     if not aws_access_key_id or not aws_secret_access_key:
         raise RuntimeError("Missing AWS_ACCESS_KEY_ID or AWS_SECRET_ACCESS_KEY env vars")
 
+    pool_connections = max(HTTP_MAX_POOL_CONNECTIONS, workers * 2)
     s3_client = boto3.client(
         "s3",
         config=Config(
-            max_pool_connections=HTTP_MAX_POOL_CONNECTIONS,
+            max_pool_connections=pool_connections,
             retries={"mode": "adaptive", "max_attempts": 10},
         ),
         region_name="us-west-2",
@@ -129,10 +215,13 @@ def main() -> None:
         total_bytes += size
 
     logger.info(
-        "Planned %d uploads (%.2f GiB). Starting with up to %d workers...",
+        "Planned %d uploads (%.2f GiB). Starting with up to %d workers "
+        "(pool=%d, per-file retries=%d)...",
         len(to_upload),
         total_bytes / 1024 / 1024 / 1024,
-        MULTIPROCESSING_MAX_WORKERS,
+        workers,
+        pool_connections,
+        UPLOAD_RETRIES,
     )
 
     if args.dry_run:
@@ -141,7 +230,7 @@ def main() -> None:
 
     errors = 0
     futures = []
-    with ThreadPoolExecutor(max_workers=MULTIPROCESSING_MAX_WORKERS) as pool:
+    with ThreadPoolExecutor(max_workers=workers) as pool:
         for f, key, _ in to_upload:
             futures.append(pool.submit(upload_one, s3_client, f, OEDI_STAGING_BUCKET, key, transfer_cfg))
 
@@ -150,13 +239,18 @@ def main() -> None:
                 key, sz = fut.result()
                 if i % 100 == 0 or i == len(futures):
                     logger.info("Progress: %d/%d (last: %s, %d bytes)", i, len(futures), key, sz)
-            except ClientError as e:
+            except (ClientError, BotoCoreError, *_TRANSIENT_UPLOAD_ERRORS) as e:
                 errors += 1
                 logger.error("Upload failed: %s", e, exc_info=False)
+            except Exception as e:
+                # Keep the job alive through unexpected thread failures; count and continue.
+                errors += 1
+                logger.error("Upload failed with unexpected error: %s", e, exc_info=False)
 
     logger.info("Done. Successful: %d  Failed: %d", len(futures) - errors, errors)
+    if errors:
+        sys.exit(1)
 
 
 if __name__ == "__main__":
     main()
-
