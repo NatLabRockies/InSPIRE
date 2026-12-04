@@ -210,7 +210,7 @@ def plot_metrics_vs_month(month_summary_by_gid_setup_df, output_file=None):
                 ax.set_xticklabels(month_labels)
                 if metric['col'] == 'RMSE_absolute' and rmse_abs_ylim is not None:
                     ax.set_ylim(*rmse_abs_ylim)
-                    ax.yaxis.set_major_locator(MultipleLocator(10))
+                    ax.yaxis.set_major_locator(MultipleLocator(20))
 
                 fig.subplots_adjust(right=0.82)
                 fig.legend(handles, labels, loc='center left', bbox_to_anchor=(0.84, 0.5),
