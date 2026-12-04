@@ -16,11 +16,13 @@ Usage:
 
 import argparse
 import calendar
+import math
 import warnings
 from pathlib import Path
 
 import matplotlib.pyplot as plt
 import pandas as pd
+from matplotlib.ticker import MultipleLocator
 
 
 def _racking_linestyle(setup):
@@ -33,6 +35,19 @@ def _racking_linestyle(setup):
     if s == 11:
         return '-.'
     return ':'
+
+
+def _padded_round10_ylim(ymin, ymax, pad_frac=0.05, floor_at_zero=True):
+    """Expand data range with padding, then round outward to multiples of 10."""
+    span = ymax - ymin
+    pad = span * pad_frac if span > 0 else 10.0
+    lo = math.floor((ymin - pad) / 10.0) * 10.0
+    hi = math.ceil((ymax + pad) / 10.0) * 10.0
+    if floor_at_zero:
+        lo = max(0.0, lo)
+    if hi <= lo:
+        hi = lo + 10.0
+    return lo, hi
 
 
 def plot_metrics_vs_month(month_summary_by_gid_setup_df, output_file=None):
@@ -133,6 +148,20 @@ def plot_metrics_vs_month(month_summary_by_gid_setup_df, output_file=None):
     months = list(range(1, 13))
     month_labels = [calendar.month_abbr[m] for m in months]
 
+    # Shared absolute RMSE y-limits: Seattle min → Tucson max (all locations)
+    rmse_abs_ylim = None
+    if 'RMSE_absolute' in month_summary_by_gid_setup_df.columns:
+        tucson_rmse = month_summary_by_gid_setup_df.loc[
+            month_summary_by_gid_setup_df['gid'] == 347412, 'RMSE_absolute'
+        ].dropna()
+        seattle_rmse = month_summary_by_gid_setup_df.loc[
+            month_summary_by_gid_setup_df['gid'] == 138250, 'RMSE_absolute'
+        ].dropna()
+        if len(tucson_rmse) and len(seattle_rmse):
+            rmse_abs_ylim = _padded_round10_ylim(
+                float(seattle_rmse.min()), float(tucson_rmse.max())
+            )
+
     saved_paths = []
 
     for gid, location_name, slug in locations:
@@ -148,7 +177,7 @@ def plot_metrics_vs_month(month_summary_by_gid_setup_df, output_file=None):
 
         for mode in metric_modes:
             for metric in mode['metrics']:
-                fig, ax = plt.subplots(figsize=(12, 8))
+                fig, ax = plt.subplots(figsize=(4, 3))
                 ax.set_title(location_name, fontsize=16, fontweight='bold')
 
                 handles = []
@@ -179,6 +208,9 @@ def plot_metrics_vs_month(month_summary_by_gid_setup_df, output_file=None):
                 ax.set_xlim(0.5, 12.5)
                 ax.set_xticks(months)
                 ax.set_xticklabels(month_labels)
+                if metric['col'] == 'RMSE_absolute' and rmse_abs_ylim is not None:
+                    ax.set_ylim(*rmse_abs_ylim)
+                    ax.yaxis.set_major_locator(MultipleLocator(10))
 
                 fig.subplots_adjust(right=0.82)
                 fig.legend(handles, labels, loc='center left', bbox_to_anchor=(0.84, 0.5),
